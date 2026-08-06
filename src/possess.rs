@@ -635,7 +635,7 @@ pub fn control_tick() {
 
     // Heavy diagnostic (throttled): bindings holding? native movement advancing pos? control
     // rotation tracking the mouse (drives movement/aim/camera together)?
-    if DIAG_CTR.fetch_add(1, Ordering::Relaxed) % 60 == 0 {
+    if crate::config::show_diag() && DIAG_CTR.fetch_add(1, Ordering::Relaxed) % 60 == 0 {
         let ai = crate::simtime::ai_state(h);
         let body = crate::simtime::object_body(h);
         let bound_p = crate::simtime::player_unit_handle();

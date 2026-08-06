@@ -54,6 +54,46 @@ const IMGUI_INPUT_ENTER_RETURNS_TRUE: i32 = 0x20;
 type BeginChildFn = unsafe extern "system" fn(*const c_char, *const ImVec2, i32, i32) -> bool;
 type EndChildFn = unsafe extern "system" fn();
 type SetScrollHereYFn = unsafe extern "system" fn(f32);
+type SetKeyboardFocusHereFn = unsafe extern "system" fn(i32);
+// TextColored(&ImVec4, fmt, ...) - varargs; we only ever call it as ("%s", cstr), so the win64 ABI
+// puts the colour ptr in RCX, "%s" in RDX and the string in R8 - matched by this 3-arg signature.
+type TextColoredFn = unsafe extern "system" fn(*const ImVec4, *const c_char, *const c_char);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ImVec4 {
+    x: f32,
+    y: f32,
+    z: f32,
+    w: f32,
+}
+
+// InputText callback flags (added to the input flags to opt into the callback events).
+const IMGUI_INPUT_CALLBACK_COMPLETION: i32 = 0x40; // Tab
+const IMGUI_INPUT_CALLBACK_HISTORY: i32 = 0x80; // Up/Down
+// Callback event keys (ImGuiKey values passed in EventKey during a history callback).
+const IMGUI_KEY_UP: i32 = 0x203;
+const IMGUI_KEY_DOWN: i32 = 0x204;
+
+/// Dear ImGui 1.90 `ImGuiInputTextCallbackData` (0x40 bytes). Field offsets verified by disassembly;
+/// the `#[repr(C)]` layout below reproduces them exactly (Ctx +0, EventFlag +8, ... SelectionEnd +0x3C).
+#[repr(C)]
+struct InputTextCallbackData {
+    ctx: *mut c_void,       // +0x00
+    event_flag: i32,        // +0x08 - which callback fired
+    flags: i32,             // +0x0C
+    user_data: *mut c_void, // +0x10
+    event_char: u16,        // +0x18
+    event_key: i32,         // +0x1C
+    buf: *mut c_char,       // +0x20 - editable buffer (points at ConsoleState.buf)
+    buf_text_len: i32,      // +0x28
+    buf_size: i32,          // +0x2C
+    buf_dirty: bool,        // +0x30
+    cursor_pos: i32,        // +0x34
+    selection_start: i32,   // +0x38
+    selection_end: i32,     // +0x3C
+}
+type InputTextCallback = unsafe extern "system" fn(*mut InputTextCallbackData) -> i32;
 
 static ORIG_DEMO: AtomicUsize = AtomicUsize::new(0);
 static HOOKED: AtomicBool = AtomicBool::new(false);
@@ -69,8 +109,180 @@ static CINEMATIC: AtomicBool = AtomicBool::new(false);
 static SIM_FROZEN: AtomicBool = AtomicBool::new(false);
 static FAULTED_WIDGETS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 
-// Input buffer for the ImGui console box. Only touched on the ImGui draw thread.
-static mut CMD_BUF: [u8; 256] = [0u8; 256];
+const CONSOLE_BUF_CAP: usize = 256;
+const CONSOLE_FILTER_CAP: usize = 128;
+
+/// All console-window state, owned by the ImGui draw thread (single instance in `CONSOLE`). The
+/// input buffer is edited in place by ImGui; the rest drives history recall, Tab-completion, the
+/// substring filter, first-open sizing and focus.
+struct ConsoleState {
+    buf: [u8; CONSOLE_BUF_CAP],    // the live command line (ImGui edits this in place)
+    filter: [u8; CONSOLE_FILTER_CAP], // substring filter for the log
+    hist_pos: Option<usize>,       // None = editing live; Some(n) = n entries back from newest
+    stash: [u8; CONSOLE_BUF_CAP],  // the live line, saved while browsing history
+    stash_len: usize,
+    reclaim_focus: bool, // grab keyboard focus into the input on the next frame
+    sized: bool,         // first-open window size has been applied
+}
+
+// Only touched on the ImGui draw thread; the history callback runs there too (inside InputText).
+static mut CONSOLE: ConsoleState = ConsoleState {
+    buf: [0u8; CONSOLE_BUF_CAP],
+    filter: [0u8; CONSOLE_FILTER_CAP],
+    hist_pos: None,
+    stash: [0u8; CONSOLE_BUF_CAP],
+    stash_len: 0,
+    reclaim_focus: false,
+    sized: false,
+};
+// Latched off if TextColored ever faults, so the console falls back to plain Text without re-probing.
+static COLORED_OK: AtomicBool = AtomicBool::new(true);
+
+/// Read a NUL-terminated buffer (up to `cap` bytes) into an owned String (lossy). Panic-free.
+unsafe fn read_cstr(p: *const u8, cap: usize) -> String {
+    let mut n = 0usize;
+    while n < cap && *p.add(n) != 0 {
+        n += 1;
+    }
+    String::from_utf8_lossy(core::slice::from_raw_parts(p, n)).into_owned()
+}
+
+/// Replace the InputText buffer with `text` (ImGui's honored write-back recipe). Panic-free: clamps
+/// to the real buffer size, NUL-terminates, and updates the length/cursor/dirty fields ImGui reads.
+unsafe fn cb_set_text(data: *mut InputTextCallbackData, text: &[u8]) {
+    let buf = (*data).buf as *mut u8;
+    let cap = (*data).buf_size.max(0) as usize;
+    if buf.is_null() || cap == 0 {
+        return;
+    }
+    let n = text.len().min(cap - 1);
+    core::ptr::copy_nonoverlapping(text.as_ptr(), buf, n);
+    *buf.add(n) = 0;
+    (*data).buf_text_len = n as i32;
+    (*data).cursor_pos = n as i32;
+    (*data).buf_dirty = true;
+}
+
+/// Longest common byte prefix of the candidates, trimmed to a valid UTF-8 boundary (candidates are
+/// ASCII, so this only matters defensively).
+fn common_prefix(items: &[String]) -> String {
+    let Some(first) = items.first() else {
+        return String::new();
+    };
+    let first = first.as_bytes();
+    let mut end = first.len();
+    for it in &items[1..] {
+        let b = it.as_bytes();
+        let mut i = 0;
+        while i < end && i < b.len() && b[i] == first[i] {
+            i += 1;
+        }
+        end = i;
+    }
+    while end > 0 && core::str::from_utf8(&first[..end]).is_err() {
+        end -= 1;
+    }
+    String::from_utf8_lossy(&first[..end]).into_owned()
+}
+
+/// Tab-completion: extend the line to the common prefix of the candidates, or cycle through them if
+/// it can't be extended further. Allocation here is fine - it only runs on a Tab keypress.
+unsafe fn cb_complete(data: *mut InputTextCallbackData) {
+    let buf = (*data).buf as *const u8;
+    if buf.is_null() {
+        return;
+    }
+    let n = ((*data).buf_text_len.max(0) as usize).min(CONSOLE_BUF_CAP - 1);
+    let line = read_cstr(buf, n);
+    let cands = crate::command::candidates(line.trim_start());
+    if cands.is_empty() {
+        return;
+    }
+    let lcp = common_prefix(&cands);
+    if lcp.len() > line.len() {
+        if cands.len() == 1 {
+            let mut t = cands[0].clone();
+            t.push(' ');
+            cb_set_text(data, t.as_bytes());
+        } else {
+            cb_set_text(data, lcp.as_bytes());
+        }
+    } else {
+        // Can't extend - cycle to the next candidate after the one currently shown.
+        let idx = cands
+            .iter()
+            .position(|c| c.as_str() == line)
+            .map(|i| (i + 1) % cands.len())
+            .unwrap_or(0);
+        let mut t = cands[idx].clone();
+        if cands.len() == 1 {
+            t.push(' ');
+        }
+        cb_set_text(data, t.as_bytes());
+    }
+}
+
+/// Up/Down history recall. On the first Up we stash the live line so Down can restore it.
+unsafe fn cb_history(data: *mut InputTextCallbackData, st: &mut ConsoleState) {
+    let len = crate::history::len();
+    if len == 0 {
+        return;
+    }
+    match (*data).event_key {
+        IMGUI_KEY_UP => {
+            let next = match st.hist_pos {
+                None => {
+                    // Save the current live line before we start browsing.
+                    let cur = ((*data).buf_text_len.max(0) as usize).min(st.stash.len() - 1);
+                    let src = (*data).buf as *const u8;
+                    if !src.is_null() {
+                        core::ptr::copy_nonoverlapping(src, st.stash.as_mut_ptr(), cur);
+                    }
+                    st.stash_len = cur;
+                    0
+                }
+                Some(p) => (p + 1).min(len - 1),
+            };
+            st.hist_pos = Some(next);
+            if let Some(s) = crate::history::get(next) {
+                cb_set_text(data, s.as_bytes());
+            }
+        }
+        IMGUI_KEY_DOWN => match st.hist_pos {
+            None => {}
+            Some(0) => {
+                st.hist_pos = None;
+                let n = st.stash_len.min(st.stash.len());
+                let stash = st.stash; // copy out (Copy) so the write into buf doesn't alias
+                cb_set_text(data, &stash[..n]);
+            }
+            Some(p) => {
+                let np = p - 1;
+                st.hist_pos = Some(np);
+                if let Some(s) = crate::history::get(np) {
+                    cb_set_text(data, s.as_bytes());
+                }
+            }
+        },
+        _ => {}
+    }
+}
+
+/// InputText callback (runs on the ImGui draw thread, inside InputText). MUST stay panic-free
+/// (`panic = abort`): only checked ops, no unwrap. A hardware fault here is caught by the `guarded`
+/// SEH frame around the InputText call.
+unsafe extern "system" fn console_cb(data: *mut InputTextCallbackData) -> i32 {
+    if data.is_null() {
+        return 0;
+    }
+    let st = &mut *core::ptr::addr_of_mut!(CONSOLE);
+    match (*data).event_flag {
+        IMGUI_INPUT_CALLBACK_COMPLETION => cb_complete(data),
+        IMGUI_INPUT_CALLBACK_HISTORY => cb_history(data, st),
+        _ => {}
+    }
+    0
+}
 
 // Skulls shown as checkboxes: (label with explainer, hs skull name). Toggling one runs
 // `hs:skull_enable <name> true|false`. State is what the user last set (the game does not
@@ -499,6 +711,10 @@ unsafe fn draw_panel() {
         let con_open = SHOW_CONSOLE.load(Ordering::Relaxed);
         if btn!(if con_open { b"Hide console\0" } else { b"Show console\0" }) {
             SHOW_CONSOLE.store(!con_open, Ordering::Relaxed);
+            if !con_open {
+                // Opening: grab keyboard focus into the input on the next frame.
+                unsafe { (*core::ptr::addr_of_mut!(CONSOLE)).reclaim_focus = true };
+            }
         }
     }
 
@@ -521,21 +737,85 @@ unsafe fn draw_console_window() {
     let begin: BeginFn = core::mem::transmute(base() + IMGUI_BEGIN);
     let end: EndFn = core::mem::transmute(base() + IMGUI_END);
     let text: TextFn = core::mem::transmute(base() + IMGUI_TEXT);
+    let text_colored: TextColoredFn = core::mem::transmute(base() + IMGUI_TEXT_COLORED);
+    let checkbox: CheckboxFn = core::mem::transmute(base() + IMGUI_CHECKBOX);
     let input: InputTextFn = core::mem::transmute(base() + IMGUI_INPUT_TEXT);
     let begin_child: BeginChildFn = core::mem::transmute(base() + IMGUI_BEGIN_CHILD);
     let end_child: EndChildFn = core::mem::transmute(base() + IMGUI_END_CHILD);
     let set_scroll: SetScrollHereYFn = core::mem::transmute(base() + IMGUI_SET_SCROLL_HERE_Y);
+    let set_focus: SetKeyboardFocusHereFn =
+        core::mem::transmute(base() + IMGUI_SET_KEYBOARD_FOCUS_HERE);
+
+    let st = &mut *core::ptr::addr_of_mut!(CONSOLE);
+
+    // First open: size the window once. SetNextWindowSize is inlined in this build, so we write the
+    // NextWindowData fields on GImGui directly (guarded - harmless if the offsets are ever wrong).
+    if !st.sized {
+        st.sized = true;
+        st.reclaim_focus = true;
+        let (w, h) = crate::config::window_size();
+        guarded("console size", || {
+            let g = *((base() + GIMGUI_PTR) as *const usize);
+            if g != 0 {
+                *((g + IMGUI_NWD_SIZE_X) as *mut f32) = w;
+                *((g + IMGUI_NWD_SIZE_Y) as *mut f32) = h;
+                *((g + IMGUI_NWD_SIZE_COND) as *mut i32) = 4; // ImGuiCond_FirstUseEver
+                *((g + IMGUI_NWD_FLAGS) as *mut i32) |= 2; // HasSize
+            }
+        });
+    }
 
     let mut open = true;
     if begin(b"Huragok Console\0".as_ptr() as *const c_char, &mut open as *mut bool, 0) {
+        // Toolbar: diagnostics toggle + a substring filter over the log.
+        let mut show = crate::config::show_diag();
+        let mut toggled = false;
+        guarded("console diag toggle", || {
+            if checkbox(b"show diagnostics\0".as_ptr() as *const c_char, &mut show) {
+                toggled = true;
+            }
+        });
+        if toggled {
+            crate::config::set_show_diag(show);
+        }
+        let filter_buf = st.filter.as_mut_ptr() as *mut c_char;
+        guarded("console filter", || {
+            input(
+                b"filter##filter\0".as_ptr() as *const c_char,
+                filter_buf,
+                CONSOLE_FILTER_CAP,
+                0,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+            );
+        });
+        let filter = read_cstr(st.filter.as_ptr(), CONSOLE_FILTER_CAP);
+        let filter = filter.trim();
+
         // Scrollable log region that fills the window minus a footer for the input line.
         let log_size = ImVec2 { x: 0.0, y: -28.0 };
         if begin_child(b"##log\0".as_ptr() as *const c_char, &log_size, 1, 0) {
-            let mut lines: Vec<String> = Vec::new();
-            crate::log::recent(&mut lines, 200);
-            for l in &lines {
-                if let Ok(t) = std::ffi::CString::new(l.as_str()) {
-                    text(b"%s\0".as_ptr() as *const c_char, t.as_ptr());
+            let mut lines: Vec<(String, String)> = Vec::new();
+            crate::log::recent_tagged(&mut lines, crate::config::scrollback());
+            for (tag, line) in &lines {
+                if !filter.is_empty() && !line.contains(filter) {
+                    continue;
+                }
+                let Ok(t) = std::ffi::CString::new(line.as_str()) else {
+                    continue;
+                };
+                let fmt = b"%s\0".as_ptr() as *const c_char;
+                if COLORED_OK.load(Ordering::Relaxed) {
+                    let [r, g, b, a] = crate::log::tag_rgba(tag);
+                    let col = ImVec4 { x: r, y: g, z: b, w: a };
+                    let ok = crate::seh::guard(|| text_colored(&col, fmt, t.as_ptr()));
+                    if !ok {
+                        COLORED_OK.store(false, Ordering::Relaxed);
+                        crate::rep!("[panel] TextColored faulted; console falls back to plain text");
+                        text(fmt, t.as_ptr());
+                    }
+                } else {
+                    text(fmt, t.as_ptr());
                 }
             }
             // Auto-follow only when already at the bottom, so scrolling up stays put.
@@ -553,22 +833,41 @@ unsafe fn draw_console_window() {
         }
         end_child();
 
-        // Input box, pinned below the scroll region.
-        let buf = core::ptr::addr_of_mut!(CMD_BUF) as *mut c_char;
-        let submitted = input(
-            b"##cmd\0".as_ptr() as *const c_char,
-            buf,
-            256,
-            IMGUI_INPUT_ENTER_RETURNS_TRUE,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-        );
+        // Auto-focus the input on open (and after each submit) so you can just type.
+        if st.reclaim_focus {
+            guarded("console focus", || set_focus(0));
+        }
+
+        // Input box, pinned below the scroll region. The callback drives history (Up/Down) and
+        // Tab-completion; Enter returns true.
+        let buf = st.buf.as_mut_ptr() as *mut c_char;
+        let cb_ptr = (console_cb as InputTextCallback) as usize as *mut c_void;
+        let ud = core::ptr::addr_of_mut!(CONSOLE) as *mut c_void;
+        let mut submitted = false;
+        guarded("console input", || {
+            submitted = input(
+                b"##cmd\0".as_ptr() as *const c_char,
+                buf,
+                CONSOLE_BUF_CAP,
+                IMGUI_INPUT_ENTER_RETURNS_TRUE
+                    | IMGUI_INPUT_CALLBACK_COMPLETION
+                    | IMGUI_INPUT_CALLBACK_HISTORY,
+                cb_ptr,
+                ud,
+            );
+        });
+        st.reclaim_focus = false;
+
         if submitted {
-            let s = std::ffi::CStr::from_ptr(buf).to_string_lossy().trim().to_string();
+            let s = read_cstr(st.buf.as_ptr(), CONSOLE_BUF_CAP).trim().to_string();
             if !s.is_empty() {
+                crate::history::record(&s);
                 crate::console::submit(s);
             }
-            *buf = 0; // clear the box
+            st.buf[0] = 0; // clear the box
+            st.hist_pos = None;
+            st.stash_len = 0;
+            st.reclaim_focus = true; // keep the caret in the box so you can keep typing
         }
     }
     end();

@@ -11,7 +11,10 @@
 mod log;
 mod campaign;
 mod cmd;
+mod command;
+mod config;
 mod console;
+mod history;
 mod dump;
 mod hooks;
 mod input;
@@ -59,6 +62,8 @@ pub extern "system" fn DllMain(_module: HINSTANCE, reason: u32, _reserved: *mut 
 /// Worker thread: bring the engine online, then hand off to feature hooks.
 unsafe extern "system" fn run(_param: *mut c_void) -> u32 {
     log::init_console();
+    config::init(); // load huragok.ini before anything logs (scrollback/hidden tags)
+    history::init(); // load persisted command history
     // stdin reader for typed console commands - only meaningful with the debug console
     // window. By default commands come from the in-game ImGui console input box.
     #[cfg(feature = "console")]
@@ -94,6 +99,8 @@ unsafe extern "system" fn run(_param: *mut c_void) -> u32 {
         input::poll_hotkeys();
         paths::update();
         script::poll();
+        config::poll(); // reload huragok.ini on change / `huragok reload`
+        history::flush(); // persist any new command-history lines
         Sleep(15);
     }
 }

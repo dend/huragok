@@ -172,7 +172,7 @@ fn cam_override(self_: *mut u8, func: *mut u8, parms: *mut c_void, orig: PeFn) {
             // the definitive signal for "why is it first-person" - if pov is None the game camera
             // shows through; if Some, our override wins with the logged cam position.
             let n = CAM_DIAG.fetch_add(1, Ordering::Relaxed);
-            if n % 90 == 0 {
+            if crate::config::show_diag() && n % 90 == 0 {
                 let p = parms as *const u8;
                 let g = [
                     *(p.add(BUC_LOCATION) as *const f64),
