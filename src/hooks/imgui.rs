@@ -58,6 +58,14 @@ type SetKeyboardFocusHereFn = unsafe extern "system" fn(i32);
 // TextColored(&ImVec4, fmt, ...) - varargs; we only ever call it as ("%s", cstr), so the win64 ABI
 // puts the colour ptr in RCX, "%s" in RDX and the string in R8 - matched by this 3-arg signature.
 type TextColoredFn = unsafe extern "system" fn(*const ImVec4, *const c_char, *const c_char);
+type SameLineFn = unsafe extern "system" fn(f32, f32); // SameLine(offset_from_start_x, spacing_w)
+type PushStyleColorFn = unsafe extern "system" fn(i32, *const ImVec4); // (ImGuiCol, &ImVec4)
+type PopStyleColorFn = unsafe extern "system" fn(i32); // PopStyleColor(count)
+// ImGuiCol indices (Dear ImGui 1.90) used for colouring buttons.
+const IMGUI_COL_TEXT: i32 = 0;
+const IMGUI_COL_BUTTON: i32 = 21;
+const IMGUI_COL_BUTTON_HOVERED: i32 = 22;
+const IMGUI_COL_BUTTON_ACTIVE: i32 = 23;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -98,7 +106,7 @@ type InputTextCallback = unsafe extern "system" fn(*mut InputTextCallbackData) -
 static ORIG_DEMO: AtomicUsize = AtomicUsize::new(0);
 static HOOKED: AtomicBool = AtomicBool::new(false);
 static PANEL: AtomicBool = AtomicBool::new(false);
-static SHOW_KF: AtomicBool = AtomicBool::new(false); // keyframe list window open
+static SHOW_DIRECTOR: AtomicBool = AtomicBool::new(false); // machinima Director window open
 static SHOW_CONSOLE: AtomicBool = AtomicBool::new(false); // ImGui console window open
 static INVULN: AtomicBool = AtomicBool::new(false); // invulnerability checkbox state
 // On/off toggles whose state we track ourselves (the game does not report it back).
@@ -393,7 +401,9 @@ pub fn toggle() {
 
 unsafe extern "system" fn demo_hook(self_: *mut c_void) {
     crate::perf::tick(); // read GAverageFPS each frame (plain global read, thread-safe)
-    if PANEL.load(Ordering::Relaxed) {
+    // Clean-capture mode: while a path plays with "Hide UI" on, draw nothing of ours.
+    let hide = crate::paths::hide_ui_during_playback();
+    if PANEL.load(Ordering::Relaxed) && !hide {
         // Backstop guard around the whole draw, on top of the per-widget guards.
         guarded("panel", || unsafe { draw_panel() });
     }
@@ -603,23 +613,21 @@ unsafe fn draw_panel() {
         }
     }
 
-    // ---- Timeline ----
+    // ---- Timeline / Director ----
     if header!(b"Timeline\0", OPEN) {
-        guarded("timeline", || unsafe { draw_timeline() });
-        let (count, _ph, playing) = crate::paths::timeline();
-        line!("{} keyframes   {}", count, if playing { "playing" } else { "stopped" });
+        let snap = crate::paths::snapshot();
+        line!(
+            "{} keyframes   {}",
+            snap.kfs.len(),
+            if snap.playing { "playing" } else { "stopped" }
+        );
         if btn!(b"Add Keyframe\0") {
             crate::paths::add();
         }
-        if btn!(b"Play / Stop\0") {
-            crate::paths::toggle_play();
-        }
-        if btn!(b"Clear\0") {
-            crate::paths::clear();
-        }
-        let kf_open = SHOW_KF.load(Ordering::Relaxed);
-        if btn!(if kf_open { b"Hide keyframe list\0" } else { b"Show keyframe list\0" }) {
-            SHOW_KF.store(!kf_open, Ordering::Relaxed);
+        let dir_open = SHOW_DIRECTOR.load(Ordering::Relaxed);
+        let dir_clicked = if dir_open { btn!(b"Close Director\0") } else { btn!(b"Open Director\0") };
+        if dir_clicked {
+            SHOW_DIRECTOR.store(!dir_open, Ordering::Relaxed);
         }
     }
 
@@ -720,9 +728,9 @@ unsafe fn draw_panel() {
 
     end();
 
-    // Separate keyframe list window, toggled from the Timeline section.
-    if SHOW_KF.load(Ordering::Relaxed) {
-        guarded("kf window", || unsafe { draw_keyframe_window() });
+    // Machinima Director window, toggled from the Timeline section.
+    if SHOW_DIRECTOR.load(Ordering::Relaxed) {
+        guarded("director window", || unsafe { draw_director_window() });
     }
     // Separate console window (log tail + command input box).
     if SHOW_CONSOLE.load(Ordering::Relaxed) {
@@ -938,48 +946,296 @@ unsafe fn draw_fps_graph() {
     }
 }
 
-/// A separate window listing every keyframe with its captured coordinates, so the
-/// timeline dots are legible. Toggled from the Timeline section.
-unsafe fn draw_keyframe_window() {
-    let begin: BeginFn = core::mem::transmute(base() + IMGUI_BEGIN);
-    let end: EndFn = core::mem::transmute(base() + IMGUI_END);
-    let text: TextFn = core::mem::transmute(base() + IMGUI_TEXT);
+/// Format seconds as `M:SS.s` for the timeline readouts.
+fn fmt_time(s: f32) -> String {
+    let s = s.max(0.0);
+    let m = (s / 60.0) as u32;
+    let r = s - (m * 60) as f32;
+    format!("{m}:{r:04.1}")
+}
 
-    let mut open = true;
-    if begin(b"Keyframes\0".as_ptr() as *const c_char, &mut open as *mut bool, 0) {
-        let kfs = crate::paths::keyframes();
-        if kfs.is_empty() {
-            text(
-                b"%s\0".as_ptr() as *const c_char,
-                b"No keyframes yet - use Add Keyframe.\0".as_ptr() as *const c_char,
-            );
-        } else {
-            for (i, k) in kfs.iter().enumerate() {
-                if let Ok(t) = std::ffi::CString::new(format!(
-                    "#{:<2}  pos ({:.0}, {:.0}, {:.0})   yaw {:.0}  pitch {:.0}   fov {:.0}",
-                    i + 1,
-                    k.0,
-                    k.1,
-                    k.2,
-                    k.4,
-                    k.3,
-                    k.6
-                )) {
-                    text(b"%s\0".as_ptr() as *const c_char, t.as_ptr());
-                }
-            }
-        }
-    }
-    end();
-    // Reflect the window's own close button back into our toggle.
-    if !open {
-        SHOW_KF.store(false, Ordering::Relaxed);
+/// Size the next window on first open (SetNextWindowSize is inlined in this build, so write the
+/// NextWindowData fields on GImGui directly). Guarded by the caller.
+unsafe fn set_next_window_size(w: f32, h: f32) {
+    let g = *((base() + GIMGUI_PTR) as *const usize);
+    if g != 0 {
+        *((g + IMGUI_NWD_SIZE_X) as *mut f32) = w;
+        *((g + IMGUI_NWD_SIZE_Y) as *mut f32) = h;
+        *((g + IMGUI_NWD_SIZE_COND) as *mut i32) = 4; // ImGuiCond_FirstUseEver
+        *((g + IMGUI_NWD_FLAGS) as *mut i32) |= 2; // HasSize
     }
 }
 
-/// Draw the keyframe track: a bar, a dot per keyframe, and the playhead line.
-/// Uses the window draw list (resolved through inlined ImGui offsets).
-unsafe fn draw_timeline() {
+static DIRECTOR_SIZED: AtomicBool = AtomicBool::new(false);
+
+/// The machinima Director: a dedicated window to capture, time, ease, scrub, preview and play a
+/// keyframed camera path. Styled to match the console (first-open sized, resizable, every call
+/// guarded so a bad RVA degrades the feature instead of crashing the game).
+unsafe fn draw_director_window() {
+    let begin: BeginFn = core::mem::transmute(base() + IMGUI_BEGIN);
+    let end: EndFn = core::mem::transmute(base() + IMGUI_END);
+    let text: TextFn = core::mem::transmute(base() + IMGUI_TEXT);
+    let text_colored: TextColoredFn = core::mem::transmute(base() + IMGUI_TEXT_COLORED);
+    let button: ButtonFn = core::mem::transmute(base() + IMGUI_BUTTON);
+    let checkbox: CheckboxFn = core::mem::transmute(base() + IMGUI_CHECKBOX);
+    let slider: SliderFn = core::mem::transmute(base() + IMGUI_SLIDER_FLOAT);
+    let separator: EndFn = core::mem::transmute(base() + IMGUI_SEPARATOR);
+    let begin_child: BeginChildFn = core::mem::transmute(base() + IMGUI_BEGIN_CHILD);
+    let end_child: EndChildFn = core::mem::transmute(base() + IMGUI_END_CHILD);
+    let same_line_fn: SameLineFn = core::mem::transmute(base() + IMGUI_SAME_LINE);
+    let push_color: PushStyleColorFn = core::mem::transmute(base() + IMGUI_PUSH_STYLE_COLOR);
+    let pop_color: PopStyleColorFn = core::mem::transmute(base() + IMGUI_POP_STYLE_COLOR);
+
+    let full = ImVec2 { x: -1.0, y: 0.0 };
+    let accent = ImVec4 { x: 0.843, y: 0.467, z: 0.341, w: 1.0 }; // Claude tan/orange
+
+    // Small guarded helpers so the body reads like a layout, not FFI.
+    let line = |s: &str| {
+        if let Ok(t) = std::ffi::CString::new(s) {
+            text(b"%s\0".as_ptr() as *const c_char, t.as_ptr());
+        }
+    };
+    let same_line = || guarded("director sameline", || same_line_fn(0.0, -1.0));
+    let do_button = |label: *const c_char| -> bool {
+        let mut clicked = false;
+        guarded("director button", || clicked = button(label, &full));
+        clicked
+    };
+    // A fixed-width button (for horizontal toolbars laid out with same_line).
+    let wbutton = |label: *const c_char, w: f32| -> bool {
+        let sz = ImVec2 { x: w, y: 0.0 };
+        let mut clicked = false;
+        guarded("director wbutton", || clicked = button(label, &sz));
+        clicked
+    };
+    // A fixed-width button tinted with an accent colour (Button/Hovered/Active pushed then popped).
+    let cbutton = |label: *const c_char, w: f32, col: [f32; 3]| -> bool {
+        let base_c = ImVec4 { x: col[0], y: col[1], z: col[2], w: 1.0 };
+        let hov = ImVec4 { x: (col[0] * 1.25).min(1.0), y: (col[1] * 1.25).min(1.0), z: (col[2] * 1.25).min(1.0), w: 1.0 };
+        let act = ImVec4 { x: col[0] * 0.8, y: col[1] * 0.8, z: col[2] * 0.8, w: 1.0 };
+        let sz = ImVec2 { x: w, y: 0.0 };
+        let mut clicked = false;
+        guarded("director cbutton", || {
+            push_color(IMGUI_COL_BUTTON, &base_c);
+            push_color(IMGUI_COL_BUTTON_HOVERED, &hov);
+            push_color(IMGUI_COL_BUTTON_ACTIVE, &act);
+            clicked = button(label, &sz);
+            pop_color(3);
+        });
+        clicked
+    };
+    let do_check = |label: &[u8], v: &mut bool| -> bool {
+        let mut ch = false;
+        guarded("director check", || ch = checkbox(label.as_ptr() as *const c_char, v));
+        ch
+    };
+    let slide = |label: *const c_char, val: &mut f32, min: f32, max: f32, fmt: *const c_char| -> bool {
+        let mut ch = false;
+        guarded("director slider", || {
+            ch = slider(
+                label,
+                IMGUI_DATATYPE_FLOAT,
+                val as *mut f32 as *mut c_void,
+                &min as *const f32 as *const c_void,
+                &max as *const f32 as *const c_void,
+                fmt,
+                0,
+            )
+        });
+        ch
+    };
+
+    if !DIRECTOR_SIZED.swap(true, Ordering::Relaxed) {
+        guarded("director size", || set_next_window_size(560.0, 620.0));
+    }
+
+    let snap = crate::paths::snapshot();
+
+    let mut open = true;
+    if begin(b"Huragok Director\0".as_ptr() as *const c_char, &mut open as *mut bool, 0) {
+        guarded("director title", || {
+            text_colored(&accent, b"%s\0".as_ptr() as *const c_char, b"MACHINIMA DIRECTOR\0".as_ptr() as *const c_char)
+        });
+
+        // ---- Transport toolbar (horizontal, colour-coded like an editor) ----
+        line(&format!(
+            "{} / {}     {} keyframes     {}",
+            fmt_time(snap.playhead),
+            fmt_time(snap.total),
+            snap.kfs.len(),
+            snap.mode.label(),
+        ));
+        if snap.countdown > 0.0 {
+            guarded("director countdown", || {
+                text_colored(
+                    &accent,
+                    b"%s\0".as_ptr() as *const c_char,
+                    std::ffi::CString::new(format!("recording in {:.0}...", snap.countdown.ceil()))
+                        .unwrap_or_default()
+                        .as_ptr(),
+                )
+            });
+        }
+        if wbutton(b"|<\0".as_ptr() as *const c_char, 34.0) {
+            crate::paths::scrub(0.0);
+        }
+        same_line();
+        let play_clicked = if snap.playing {
+            cbutton(b"|| Pause\0".as_ptr() as *const c_char, 96.0, [0.72, 0.52, 0.20])
+        } else {
+            cbutton(b"|> Play\0".as_ptr() as *const c_char, 96.0, [0.22, 0.55, 0.30])
+        };
+        if play_clicked {
+            crate::paths::toggle_play();
+        }
+        same_line();
+        if cbutton(b"[] Stop\0".as_ptr() as *const c_char, 82.0, [0.62, 0.24, 0.24]) {
+            crate::paths::stop();
+        }
+        same_line();
+        if let Ok(cs) = std::ffi::CString::new(format!("Mode: {}", snap.mode.label())) {
+            if wbutton(cs.as_ptr(), 140.0) {
+                crate::paths::cycle_mode();
+            }
+        }
+        let mut speed = snap.speed;
+        if slide(b"Speed\0".as_ptr() as *const c_char, &mut speed, 0.1, 4.0, b"%.2fx\0".as_ptr() as *const c_char) {
+            crate::paths::set_speed(speed);
+        }
+
+        // ---- Track + scrub ----
+        guarded("director track", || draw_track(&snap));
+        if snap.total > 0.0 {
+            let mut ph = snap.playhead;
+            if slide(b"Scrub\0".as_ptr() as *const c_char, &mut ph, 0.0, snap.total, b"%.1f s\0".as_ptr() as *const c_char) {
+                crate::paths::scrub(ph);
+            }
+        }
+
+        guarded("director sep1", || separator());
+
+        // ---- Keyframe list ----
+        let list_size = ImVec2 { x: 0.0, y: 150.0 };
+        let mut child_ok = false;
+        guarded("director list begin", || {
+            child_ok = begin_child(b"##kflist\0".as_ptr() as *const c_char, &list_size, 1, 0)
+        });
+        if child_ok {
+            if snap.kfs.is_empty() {
+                line("No keyframes. Fly the free-cam (INSERT) and Add.");
+            }
+            for (i, k) in snap.kfs.iter().enumerate() {
+                let mark = if i == snap.sel { ">" } else { " " };
+                let lbl = format!(
+                    "{} #{:<2} @{}  travel {:.1}s  hold {:.1}s  {}##kf{}",
+                    mark,
+                    i + 1,
+                    fmt_time(k.start),
+                    k.travel,
+                    k.hold,
+                    k.ease.label(),
+                    i
+                );
+                if let Ok(cs) = std::ffi::CString::new(lbl) {
+                    let clicked = if i == snap.sel {
+                        cbutton(cs.as_ptr(), -1.0, [0.35, 0.30, 0.22]) // selected row tinted
+                    } else {
+                        do_button(cs.as_ptr())
+                    };
+                    if clicked {
+                        crate::paths::select(i);
+                    }
+                }
+            }
+        }
+        guarded("director list end", || end_child());
+
+        // ---- Inspector for the selected keyframe ----
+        guarded("director sep2", || separator());
+        if let Some(k) = snap.kfs.get(snap.sel) {
+            line(&format!("Keyframe {} / {}", snap.sel + 1, snap.kfs.len()));
+            line(&format!(
+                "pos ({:.0}, {:.0}, {:.0})   yaw {:.0}  pitch {:.0}   fov {:.0}",
+                k.x, k.y, k.z, k.yaw, k.pitch, k.fov
+            ));
+            let mut travel = k.travel;
+            if slide(b"Travel (s)\0".as_ptr() as *const c_char, &mut travel, 0.0, 15.0, b"%.2f\0".as_ptr() as *const c_char) {
+                crate::paths::set_travel(snap.sel, travel);
+            }
+            let mut hold = k.hold;
+            if slide(b"Hold (s)\0".as_ptr() as *const c_char, &mut hold, 0.0, 15.0, b"%.2f\0".as_ptr() as *const c_char) {
+                crate::paths::set_hold(snap.sel, hold);
+            }
+            let mut dil = k.dilation;
+            if slide(b"Time dilation\0".as_ptr() as *const c_char, &mut dil, 0.05, 4.0, b"%.2fx\0".as_ptr() as *const c_char) {
+                crate::paths::set_dilation(snap.sel, dil);
+            }
+            if let Ok(cs) = std::ffi::CString::new(format!("Ease: {}", k.ease.label())) {
+                if wbutton(cs.as_ptr(), 160.0) {
+                    crate::paths::cycle_ease(snap.sel);
+                }
+            }
+            let bw = 128.0;
+            if wbutton(b"Go to\0".as_ptr() as *const c_char, bw) {
+                crate::paths::goto(snap.sel);
+            }
+            same_line();
+            if wbutton(b"Re-capture\0".as_ptr() as *const c_char, bw) {
+                crate::paths::recapture(snap.sel);
+            }
+            if wbutton(b"Insert after\0".as_ptr() as *const c_char, bw) {
+                crate::paths::insert_after(snap.sel);
+            }
+            same_line();
+            if cbutton(b"Delete\0".as_ptr() as *const c_char, bw, [0.62, 0.24, 0.24]) {
+                crate::paths::delete(snap.sel);
+            }
+            if wbutton(b"Move <\0".as_ptr() as *const c_char, 61.0) {
+                crate::paths::move_kf(snap.sel, -1);
+            }
+            same_line();
+            if wbutton(b"Move >\0".as_ptr() as *const c_char, 61.0) {
+                crate::paths::move_kf(snap.sel, 1);
+            }
+        }
+
+        // ---- Capture + record helpers ----
+        guarded("director sep3", || separator());
+        if cbutton(b"+ Add keyframe (current view)\0".as_ptr() as *const c_char, 260.0, [0.30, 0.50, 0.72]) {
+            crate::paths::add();
+        }
+        let mut hide = snap.hide_ui;
+        if do_check(b"Hide UI during playback\0", &mut hide) {
+            crate::paths::set_hide_ui(hide);
+        }
+        let mut cd = snap.countdown_on;
+        if do_check(b"3-2-1 countdown before playback\0", &mut cd) {
+            crate::paths::set_countdown_on(cd);
+        }
+
+        // ---- Save / load ----
+        guarded("director sep4", || separator());
+        if wbutton(b"Save\0".as_ptr() as *const c_char, 90.0) {
+            crate::paths::save();
+        }
+        same_line();
+        if wbutton(b"Load\0".as_ptr() as *const c_char, 90.0) {
+            crate::paths::load();
+        }
+        same_line();
+        if cbutton(b"Clear all\0".as_ptr() as *const c_char, 100.0, [0.62, 0.24, 0.24]) {
+            crate::paths::clear();
+        }
+    }
+    end();
+    if !open {
+        SHOW_DIRECTOR.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Draw the timeline track: a bar with time ticks, a dwell block + marker per keyframe positioned
+/// by real time, the selected marker highlighted, and the playhead. Uses the window draw list.
+unsafe fn draw_track(snap: &crate::paths::Snapshot) {
     let inv: InvisibleFn = core::mem::transmute(base() + IMGUI_INVISIBLE_BUTTON);
     let add_rect: AddRectFn = core::mem::transmute(base() + IMGUI_DRAW_ADD_RECT_FILLED);
     let add_line: AddLineFn = core::mem::transmute(base() + IMGUI_DRAW_ADD_LINE);
@@ -998,35 +1254,43 @@ unsafe fn draw_timeline() {
         return;
     }
 
-    // Reserve the track area so following widgets do not overlap it. Span the full content
-    // width: content-region max x (window+0x250) minus the cursor x.
+    // Reserve the track area so following widgets do not overlap it. Span the full content width.
     let origin = *((win + IMGUI_WIN_CURSOR_POS) as *const ImVec2);
     let content_max_x = *((win + IMGUI_WIN_CONTENT_MAX_X) as *const f32);
     let avail = (content_max_x - origin.x).max(64.0);
-    let size = ImVec2 { x: avail, y: 46.0 };
-    inv(b"##timeline\0".as_ptr() as *const c_char, &size, 0);
+    let size = ImVec2 { x: avail, y: 52.0 };
+    inv(b"##track\0".as_ptr() as *const c_char, &size, 0);
 
     let x0 = origin.x + 4.0;
     let y0 = origin.y + 6.0;
     let w = size.x - 8.0;
-    let h = 32.0;
+    let h = 34.0;
 
     // Colours are 0xAABBGGRR.
-    add_rect(dl, &ImVec2 { x: x0, y: y0 }, &ImVec2 { x: x0 + w, y: y0 + h }, 0xff2a_2a2a, 4.0, 0);
+    add_rect(dl, &ImVec2 { x: x0, y: y0 }, &ImVec2 { x: x0 + w, y: y0 + h }, 0xff20_2020, 4.0, 0);
 
-    let (count, playhead, _playing) = crate::paths::timeline();
+    let total = snap.total.max(0.0001);
+    // Time ruler ticks below the bar.
+    let step = if total <= 10.0 { 1.0 } else if total <= 30.0 { 5.0 } else { 10.0 };
+    let mut tt = 0.0f32;
+    while tt <= total {
+        let x = x0 + (tt / total) * w;
+        add_line(dl, &ImVec2 { x, y: y0 + h }, &ImVec2 { x, y: y0 + h + 4.0 }, 0xff40_4040, 1.0);
+        tt += step;
+    }
+
     let cy = y0 + h * 0.5;
-    for i in 0..count {
-        let f = if count > 1 {
-            i as f32 / (count - 1) as f32
-        } else {
-            0.0
-        };
-        let cx = x0 + f * w;
-        add_circle(dl, &ImVec2 { x: cx, y: cy }, 5.0, 0xff50_c8ff, 12);
+    for (i, k) in snap.kfs.iter().enumerate() {
+        let sx = x0 + (k.start / total) * w;
+        // Dwell block for a hold.
+        if k.hold > 0.0 {
+            let ex = x0 + ((k.start + k.hold) / total) * w;
+            add_rect(dl, &ImVec2 { x: sx, y: y0 + h * 0.30 }, &ImVec2 { x: ex, y: y0 + h * 0.70 }, 0x8050_c8ff, 2.0, 0);
+        }
+        let (col, r) = if i == snap.sel { (0xff57_77d7u32, 6.5f32) } else { (0xff50_c8ffu32, 5.0f32) };
+        add_circle(dl, &ImVec2 { x: sx, y: cy }, r, col, 14);
     }
-    if count >= 1 {
-        let px = x0 + playhead as f32 * w;
-        add_line(dl, &ImVec2 { x: px, y: y0 }, &ImVec2 { x: px, y: y0 + h }, 0xff50_50ff, 2.0);
-    }
+
+    let px = x0 + (snap.playhead / total).clamp(0.0, 1.0) * w;
+    add_line(dl, &ImVec2 { x: px, y: y0 - 2.0 }, &ImVec2 { x: px, y: y0 + h + 2.0 }, 0xff50_50ff, 2.0);
 }

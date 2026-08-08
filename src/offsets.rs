@@ -42,6 +42,8 @@ pub const IMGUI_SET_SCROLL_HERE_Y: usize = 0x0072_cb3a0; // SetScrollHereY(ratio
 pub const IMGUI_SET_KEYBOARD_FOCUS_HERE: usize = 0x072c_61e0; // SetKeyboardFocusHere(i32 offset)
 pub const IMGUI_TEXT_COLORED: usize = 0x0731_05f0; // TextColored(&ImVec4, fmt, ...) - call as ("%s", cstr)
 pub const IMGUI_POP_STYLE_COLOR: usize = 0x072b_9910; // PopStyleColor(i32 count)
+pub const IMGUI_PUSH_STYLE_COLOR: usize = 0x072b_98b0; // PushStyleColor(i32 idx, &ImVec4) - ImVec4 overload
+pub const IMGUI_SAME_LINE: usize = 0x072c_a0d0; // SameLine(f32 offset_from_start_x, f32 spacing_w)
 // ImGuiContext.NextWindowData fields (write raw before Begin; SetNextWindowSize is inlined in this build).
 pub const IMGUI_NWD_FLAGS: usize = 0x47b8; // NextWindowData.Flags (|= 2 = HasSize)
 pub const IMGUI_NWD_SIZE_COND: usize = 0x47c0; // NextWindowData.SizeCond (4 = FirstUseEver)
