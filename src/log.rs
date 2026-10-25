@@ -29,16 +29,6 @@ static CONOUT: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static LINES: Mutex<std::collections::VecDeque<String>> =
     Mutex::new(std::collections::VecDeque::new());
 
-/// Copy the last `max` log lines (oldest-first) into `out`, for the ImGui console.
-pub fn recent(out: &mut Vec<String>, max: usize) {
-    out.clear();
-    let l = LINES.lock().unwrap_or_else(|e| e.into_inner());
-    let start = l.len().saturating_sub(max);
-    for s in l.iter().skip(start) {
-        out.push(s.clone());
-    }
-}
-
 struct LogState {
     last: String,
     dup: u32,
@@ -50,36 +40,82 @@ static STATE: Mutex<LogState> = Mutex::new(LogState {
     file: None,
 });
 
-/// Colour a `[tag]` by subsystem (prefix match, so `pawnfx` inherits `pawn`).
-fn tag_color(tag: &str) -> &'static str {
-    const MAP: &[(&str, &str)] = &[
-        ("freecam", "\x1b[38;2;97;175;239m"),
-        ("camhook", "\x1b[38;2;97;175;239m"),
-        ("cam", "\x1b[38;2;97;175;239m"),
-        ("panel", "\x1b[38;2;198;120;221m"),
-        ("imgui", "\x1b[38;2;198;120;221m"),
-        ("demo", "\x1b[38;2;198;120;221m"),
-        ("hud", "\x1b[38;2;198;120;221m"),
-        ("fullbody", "\x1b[38;2;152;195;121m"),
-        ("scale", "\x1b[38;2;152;195;121m"),
-        ("pawn", "\x1b[38;2;229;192;123m"),
-        ("cheat", "\x1b[38;2;229;192;123m"),
-        ("freeze", "\x1b[38;2;229;192;123m"),
-        ("time", "\x1b[38;2;86;182;194m"),
-        ("cine", "\x1b[38;2;86;182;194m"),
-        ("fault", "\x1b[38;2;224;108;117m"),
-        ("err", "\x1b[38;2;224;108;117m"),
-        ("console", "\x1b[38;2;128;128;128m"),
-        ("hook", "\x1b[38;2;128;128;128m"),
-        ("verify", "\x1b[38;2;128;128;128m"),
-        ("scan", "\x1b[38;2;128;128;128m"),
-    ];
-    for (k, c) in MAP {
+/// Subsystem colour palette (prefix match, so `pawnfx` inherits `pawn`). One source of truth for
+/// both the debug-console ANSI and the in-game ImGui console (`tag_rgba`).
+const TAG_RGB: &[(&str, [u8; 3])] = &[
+    ("freecam", [97, 175, 239]),
+    ("camhook", [97, 175, 239]),
+    ("cam", [97, 175, 239]),
+    ("panel", [198, 120, 221]),
+    ("imgui", [198, 120, 221]),
+    ("demo", [198, 120, 221]),
+    ("hud", [198, 120, 221]),
+    ("fullbody", [152, 195, 121]),
+    ("scale", [152, 195, 121]),
+    ("pawn", [229, 192, 123]),
+    ("cheat", [229, 192, 123]),
+    ("freeze", [229, 192, 123]),
+    ("time", [86, 182, 194]),
+    ("cine", [86, 182, 194]),
+    ("fault", [224, 108, 117]),
+    ("err", [224, 108, 117]),
+    ("console", [128, 128, 128]),
+    ("hook", [128, 128, 128]),
+    ("verify", [128, 128, 128]),
+    ("scan", [128, 128, 128]),
+];
+const ACCENT_RGB: [u8; 3] = [215, 119, 87]; // Claude accent (tan/orange)
+
+fn builtin_rgb(tag: &str) -> [u8; 3] {
+    for (k, c) in TAG_RGB {
         if tag.starts_with(k) {
-            return c;
+            return *c;
         }
     }
-    ACCENT
+    ACCENT_RGB
+}
+
+/// ANSI truecolor escape for a tag (debug console; built-in palette only, no lock).
+fn tag_color(tag: &str) -> String {
+    let [r, g, b] = builtin_rgb(tag);
+    format!("\x1b[38;2;{r};{g};{b}m")
+}
+
+/// RGB for a tag: a config `[colors]` override first, else the built-in palette (for the ImGui console).
+pub fn tag_rgb(tag: &str) -> [u8; 3] {
+    crate::config::tag_color_override(tag).unwrap_or_else(|| builtin_rgb(tag))
+}
+
+/// Normalized RGBA (alpha 1) for ImGui `TextColored`.
+pub fn tag_rgba(tag: &str) -> [f32; 4] {
+    let [r, g, b] = tag_rgb(tag);
+    [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0]
+}
+
+/// The `[tag]` of a stored line, or "" if untagged.
+fn tag_of(s: &str) -> &str {
+    s.strip_prefix('[')
+        .and_then(|r| r.find(']').map(|e| &r[..e]))
+        .unwrap_or("")
+}
+
+/// Copy the last `max` VISIBLE log lines as `(tag, line)` for the ImGui console. Lines whose tag is
+/// hidden (config, prefix match) are skipped unless `huragok diag on`. `tag` drives the colour.
+pub fn recent_tagged(out: &mut Vec<(String, String)>, max: usize) {
+    out.clear();
+    let show = crate::config::show_diag();
+    let l = LINES.lock().unwrap_or_else(|e| e.into_inner());
+    for s in l.iter() {
+        let tag = tag_of(s);
+        if !show && !tag.is_empty() && crate::config::is_hidden_tag(tag) {
+            continue;
+        }
+        out.push((tag.to_string(), s.clone()));
+    }
+    let n = out.len().saturating_sub(max);
+    if n > 0 {
+        out.drain(..n);
+    }
 }
 
 fn con_write(s: &str) {
@@ -126,6 +162,13 @@ pub fn init_console() {
         if devnull != INVALID_HANDLE_VALUE {
             SetStdHandle(STD_OUTPUT_HANDLE, devnull);
             SetStdHandle(STD_ERROR_HANDLE, devnull);
+        }
+
+        // Preserve the previous session's log one deep before `emit` truncates a fresh one, so a
+        // session that produced a great result (e.g. a working possession) is never lost to relaunch.
+        if let Some(p) = log_path() {
+            let prev = p.with_file_name("huragok_log.prev.txt");
+            let _ = std::fs::rename(&p, &prev);
         }
 
         #[cfg(feature = "console")]
@@ -214,10 +257,11 @@ pub fn emit(msg: &str) {
         let _ = f.flush();
     }
 
-    // Mirror into the ring buffer the ImGui console reads.
+    // Mirror into the ring buffer the ImGui console reads (bounded by the config scrollback).
     if let Ok(mut l) = LINES.lock() {
         l.push_back(msg.to_string());
-        while l.len() > 200 {
+        let cap = crate::config::scrollback().max(1);
+        while l.len() > cap {
             l.pop_front();
         }
     }

@@ -38,6 +38,17 @@ pub const IMGUI_INPUT_TEXT: usize = 0x0731_b270; // InputText(label, buf, buf_si
 pub const IMGUI_BEGIN_CHILD: usize = 0x0072_bfbe0; // BeginChild(str_id, &size, border(0/1), flags) -> bool
 pub const IMGUI_END_CHILD: usize = 0x0072_bfc40; // EndChild()
 pub const IMGUI_SET_SCROLL_HERE_Y: usize = 0x0072_cb3a0; // SetScrollHereY(ratio) - pass 1.0 for bottom
+// Terminal-console additions (verified by disassembly of InputTextEx and neighbours; Dear ImGui 1.90).
+pub const IMGUI_SET_KEYBOARD_FOCUS_HERE: usize = 0x072c_61e0; // SetKeyboardFocusHere(i32 offset)
+pub const IMGUI_TEXT_COLORED: usize = 0x0731_05f0; // TextColored(&ImVec4, fmt, ...) - call as ("%s", cstr)
+pub const IMGUI_POP_STYLE_COLOR: usize = 0x072b_9910; // PopStyleColor(i32 count)
+pub const IMGUI_PUSH_STYLE_COLOR: usize = 0x072b_98b0; // PushStyleColor(i32 idx, &ImVec4) - ImVec4 overload
+pub const IMGUI_SAME_LINE: usize = 0x072c_a0d0; // SameLine(f32 offset_from_start_x, f32 spacing_w)
+// ImGuiContext.NextWindowData fields (write raw before Begin; SetNextWindowSize is inlined in this build).
+pub const IMGUI_NWD_FLAGS: usize = 0x47b8; // NextWindowData.Flags (|= 2 = HasSize)
+pub const IMGUI_NWD_SIZE_COND: usize = 0x47c0; // NextWindowData.SizeCond (4 = FirstUseEver)
+pub const IMGUI_NWD_SIZE_X: usize = 0x47d8; // NextWindowData.SizeVal.x
+pub const IMGUI_NWD_SIZE_Y: usize = 0x47dc; // NextWindowData.SizeVal.y
 // ImGuiWindow field offsets (from the current-window pointer at ctx+0x3ed8).
 pub const IMGUI_WIN_SCROLL_Y: usize = 0x88; // window.Scroll.y
 pub const IMGUI_WIN_SCROLLMAX_Y: usize = 0x90; // window.ScrollMax.y

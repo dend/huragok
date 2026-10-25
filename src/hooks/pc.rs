@@ -71,9 +71,10 @@ unsafe extern "system" fn pc_detour(self_: *mut u8, func: *mut u8, parms: *mut c
             crate::stats::refresh(self_);
             if t % 256 == 0 {
                 crate::campaign::refresh(self_);
-                // Persistent observer-team probe (confirms player+0xAC after release, when the
-                // possession diag isn't running). 1 = UNSC (faction reset), 3 = Covenant, etc.
-                crate::rep!("[obsteam] player+0xAC={:?}", crate::simtime::player_team_byte());
+                // Persistent observer-team probe (diagnostic; only when diagnostics are shown).
+                if crate::config::show_diag() {
+                    crate::rep!("[obsteam] player+0xAC={:?}", crate::simtime::player_team_byte());
+                }
             }
             IN_DRAIN.with(|d| d.set(false));
         }

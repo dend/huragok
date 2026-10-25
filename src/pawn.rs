@@ -705,40 +705,19 @@ pub fn reassert_pawn_hidden(pawn: *mut u8) {
     pe_call(pawn, "SetActorHiddenInGame", &mut h as *mut _ as *mut c_void, 1);
 }
 
-/// Run a console command line (from the console input reader or the watched command file).
-/// Lines beginning with `huragok` are mod builtins handled here; everything else goes to the
-/// game via ExecuteConsoleCommand.
+/// Run a console command line (from the console input box, the stdin reader, or the watched command
+/// file). First a config alias is expanded (single pass); lines that then start with `huragok` are
+/// dispatched to the command registry; everything else goes to the game via ExecuteConsoleCommand.
 pub fn run_console_line(pc: *mut u8, cmd: &str) {
-    let t = cmd.trim();
+    let expanded = crate::config::expand_alias(cmd);
+    let t = expanded.trim();
     if let Some(rest) = t.strip_prefix("huragok") {
         if rest.is_empty() || rest.starts_with(char::is_whitespace) {
-            huragok_builtin(pc, rest.trim());
+            crate::command::dispatch(pc, rest.trim());
             return;
         }
     }
-    run_console(pc, cmd);
-}
-
-/// Dispatch a `huragok <subcommand>` mod builtin (game thread).
-fn huragok_builtin(pc: *mut u8, rest: &str) {
-    match rest.split_whitespace().next() {
-        Some("possess") | Some("spectate") => crate::possess::select_and_possess(pc),
-        Some("control") | Some("drive") => crate::possess::control(pc),
-        Some("ai") => crate::possess::set_ai(pc, rest.split_whitespace().nth(1) != Some("off")),
-        Some("diagunit") => crate::possess::diagunit(pc),
-        Some("diagweapon") => crate::possess::diagweapon(pc),
-        Some("unpossess") | Some("release") => crate::possess::unpossess(),
-        Some("view") => {
-            let arg = rest.split_whitespace().nth(1).unwrap_or("toggle");
-            crate::possess::set_view(arg);
-        }
-        Some("dump") | Some("refs") => crate::dump::run(pc),
-        Some("run") => crate::script::run_now(),
-        None | Some("help") => {
-            crate::rep!("[huragok] builtins: possess | control | release | ai <on|off> | view <first|third> | diagunit | dump | run | help");
-        }
-        Some(other) => crate::rep!("[huragok] unknown builtin '{}' (try: help)", other),
-    }
+    run_console(pc, t);
 }
 
 /// Third-person body, surgically. The pawn owns EIGHT skeletal meshes: first-person
